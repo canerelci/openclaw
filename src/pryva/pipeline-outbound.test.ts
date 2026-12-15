@@ -445,7 +445,7 @@ describe("onMessageSending persona integrity (T2018, D644)", () => {
     const out = await reply("tr");
     expect(out).toEqual({ content: IN_PERSONA });
     expect(cortexCalls()).toHaveLength(2);
-    expect(cortexCalls()[1].body.draft).toBe(IN_PERSONA);
+    expect(cortexCalls()[1]?.body.draft).toBe(IN_PERSONA);
     expect(calls().some((c) => c.path === "/pipeline/mouth")).toBe(false);
     expect(roleBreakStep()?.body.metadata).toMatchObject({
       reason: "role_break",
