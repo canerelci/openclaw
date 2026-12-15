@@ -2,7 +2,7 @@
  * Finalize gate — before_agent_finalize.
  *
  * One deterministic gate runs here, forcing at most ONE model rewrite: zero-tool stalling,
- * where the draft promises a deliverable the run never started (see stalling.ts). Cortex
+ * where the Ear plan said the request needs tools and the run called none (see stalling.ts). Cortex
  * cannot catch this — its payload carries no tool-call information and its "block" verdict
  * never cancels a send — so the gate lives here, where the run's tool history is known and
  * the harness can force another pass.
@@ -23,7 +23,7 @@ import type {
   PluginHookBeforeAgentFinalizeResult,
 } from "../plugins/types.js";
 import { logFlowStep, type PryvaPipeline } from "./pipeline.js";
-import { STALL_REVISE_INSTRUCTION, isStallingTurn } from "./stalling.js";
+import { STALL_REVISE_INSTRUCTION, getToolCallsCount } from "./stalling.js";
 
 /** Run-stable key so the harness caps the enforced rewrite at one per run. */
 const STALL_RETRY_KEY = "pryva-empty-promise";
@@ -39,14 +39,32 @@ export async function onBeforeAgentFinalize(
   }
 
   const runId = event?.runId ?? ctx?.runId;
-  const gate = isStallingTurn(runId, draft)
-    ? {
-        reason: "empty_promise",
-        summary: "pryva: draft promised work the run never started — forcing one rewrite",
-        instruction: STALL_REVISE_INSTRUCTION,
-        key: STALL_RETRY_KEY,
+  // The Ear's typed `needs_tools` says the request needed tools; a run that called none is the
+  // stall. The plan is the inbound's, found through the run's flow binding. A run with no known id
+  // or no bound plan is never accused.
+  const flowId = pipeline.registry.resolve(
+    runId,
+    event?.sessionId,
+    event?.sessionKey ?? ctx?.sessionKey,
+  )?.flowId;
+  let needsTools = false;
+  if (runId && flowId) {
+    for (const [, inbound] of pipeline.ctxStore.entries()) {
+      if (inbound.flowId === flowId && inbound.earPlan?.needs_tools === true) {
+        needsTools = true;
+        break;
       }
-    : null;
+    }
+  }
+  const gate =
+    needsTools && getToolCallsCount(runId) === 0
+      ? {
+          reason: "empty_promise",
+          summary: "pryva: the Ear expected tools and the run called none — forcing one rewrite",
+          instruction: STALL_REVISE_INSTRUCTION,
+          key: STALL_RETRY_KEY,
+        }
+      : null;
   if (!gate) {
     return;
   }

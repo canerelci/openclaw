@@ -18,7 +18,7 @@ import type {
   PluginHookMessageSendingEvent,
   PluginHookMessageSendingResult,
 } from "../plugins/hook-message.types.js";
-import { isFastAck } from "./ack.js";
+import { consumeFastAckSent } from "./ack.js";
 import { pryvaFetch } from "./backend.js";
 import type { PipelineInboundContext } from "./context.js";
 import { neutralizeErrorReply, safeLine } from "./error-reply.js";
@@ -28,10 +28,10 @@ import { classifyGroupOutboundTarget, decideGroupOutboundGate } from "./group-ou
 import { logFlowStep, type PryvaPipeline } from "./pipeline.js";
 import { baseStripOutbound } from "./sanitize.js";
 import {
-  demoteEmptyPromise,
   getToolCallsCount,
   getToolEvidence,
-  isStallingTurn,
+  honestStallLine,
+  runUsedWorkTools,
 } from "./stalling.js";
 
 /**
@@ -67,9 +67,17 @@ type CortexAnswer = {
   issues?: Array<{ type?: string }>;
 };
 
-function hasRoleBreakIssue(answer: CortexAnswer | null): boolean {
-  return Array.isArray(answer?.issues) && answer.issues.some((i) => i?.type === "role_break");
+function hasIssue(answer: CortexAnswer | null, types: readonly string[]): boolean {
+  return Array.isArray(answer?.issues) && answer.issues.some((i) => types.includes(i?.type ?? ""));
 }
+
+function hasRoleBreakIssue(answer: CortexAnswer | null): boolean {
+  return hasIssue(answer, ["role_break"]);
+}
+
+// Cortex's typed verdicts for a reply that promises or reports work. Acted on only when the run
+// called no work tool; never a match on the reply's words.
+const STALL_ISSUE_TYPES = ["zero_tool_stall", "false_completion"] as const;
 
 function matchInboundContext(
   pipeline: PryvaPipeline,
@@ -98,10 +106,10 @@ export async function onMessageSending(
   }
   let content = sanitized;
 
-  // A canned fast-ack (D3) is pre-approved — skip Cortex AND Mouth so the one
-  // message meant to be instant never pays an LLM QA/polish round-trip. The
-  // length checks below already skip most acks; this makes it explicit + exact.
-  const isAck = isFastAck(content);
+  // The pipeline's own instant send (Ear ack, quota refusal) is pre-approved — skip Cortex AND
+  // Mouth so the one message meant to be instant never pays an LLM QA/polish round-trip. It is
+  // the send pipeline-inbound marked for this recipient and text, not a reading of the words.
+  const isAck = consumeFastAckSent(event?.to, content);
 
   // A sanitized provider/system error reply (billing, rate-limit, etc.) must
   // reach the customer byte-for-byte. Cortex and Mouth both operate as if
@@ -325,6 +333,41 @@ export async function onMessageSending(
       // Decided here: no Mouth (its request carries no issue to fix) and no later backstop
       // that could put the break or a promise back into the line.
       return content !== event.content ? { content } : undefined;
+    } else if (hasIssue(result, STALL_ISSUE_TYPES) && runId && !runUsedWorkTools(runId)) {
+      // Zero-tool stalling: Cortex typed the reply as a promise/completion claim and the run
+      // called no work tool. Cortex's own content is the candidate; else the honest line.
+      const candidate =
+        typeof result?.content === "string" &&
+        result.content.trim() &&
+        result.content.trim() !== content.trim()
+          ? result.content
+          : null;
+      const responseLanguage =
+        typeof earPlan?.response_language === "string" ? earPlan.response_language : undefined;
+      const replaced = candidate ?? honestStallLine(responseLanguage);
+      pipeline.log.warn(
+        `outbound empty promise blocked (run=${runId} to=${to ?? "?"}) [${flowId}]`,
+      );
+      logFlowStep(
+        pipeline,
+        { flowId },
+        {
+          step_name: "ocw_empty_promise_blocked",
+          step_type: "internal",
+          status: "ok",
+          input_text: content.slice(0, 500),
+          output_text: replaced.slice(0, 500),
+          metadata: {
+            reason: "zero_tool_stalling",
+            issues: (result?.issues ?? []).map((i) => i?.type ?? null),
+            method: candidate ? "cortex" : "honest_line",
+            channel: channel ?? null,
+            to: to ?? null,
+          },
+        },
+      );
+      // Decided here: no Mouth, which could put the promise back (flow fl-6cb0e7d6fda4).
+      return replaced !== event.content ? { content: replaced } : undefined;
     } else if (result?.content) {
       content = result.content;
     } else if (result?.action === "block") {
@@ -339,13 +382,10 @@ export async function onMessageSending(
     );
   }
 
-  // Mouth polish ONLY when the draft needs formatting help — not merely because it is long.
-  // Length alone used to force Mouth on clean prose ("Tamam Caner, anladım…"), and Mouth then
-  // free-rewrote it into a mid-conversation greeting (Sinan 2026-07-11). Greeting policy and
-  // substance belong to the agent + backend, not a formatter. Triggers are structural only:
-  // markdown / tables / code fences / list markup / UUID-shaped tokens.
-  const needsMouth = /[|#*`[\]{}]/.test(content) || /\b[0-9a-f]{8}-[0-9a-f]{4}\b/i.test(content);
-  if (!isAck && !pipeline.cfg.pipeline.disableMouth && needsMouth && isReplyToMatchedInbound) {
+  // Mouth polish: a reply to a matched inbound, longer than 80 characters (T2021, Seda's decision).
+  // No pattern on the draft's characters decides it (the old markup/UUID regex is gone).
+  const needsMouth = isReplyToMatchedInbound && content.length > 80;
+  if (!isAck && !pipeline.cfg.pipeline.disableMouth && needsMouth) {
     const result = (await pryvaFetch(
       pipeline.cfg,
       "POST",
@@ -362,38 +402,6 @@ export async function onMessageSending(
     if (result?.polished) {
       content = result.polished;
     }
-  }
-
-  // Zero-tool stalling backstop — LAST, after Cortex and Mouth.
-  //
-  // Ordering is load-bearing. The finalize gate (pipeline-finalize.ts) already forced one model
-  // rewrite, but the harness caps that retry budget and then delivers the draft regardless
-  // (lifecycle-hook-helpers.ts: `nextCount > maxAttempts` → `continue`), so a promise can still
-  // arrive here. Cortex cannot stop it either: it is blind to tool calls and its "block" verdict
-  // never cancels a send. And Mouth — nominally a formatter that never adds content — has been
-  // observed REINTRODUCING a promise into an honest draft (flow fl-6cb0e7d6fda4: honest
-  // "logo dosyasını atabilir misin?" in, "Hemen yenisini hazırlıyorum…" out, changed=true).
-  // Running this before those stages would let either of them put the lie back. Last word wins.
-  if (!isAck && isStallingTurn(runId, content)) {
-    const responseLanguage =
-      typeof earPlan?.response_language === "string" ? earPlan.response_language : undefined;
-    const demoted = demoteEmptyPromise(content, responseLanguage);
-    pipeline.log.warn(
-      `outbound empty promise demoted (run=${runId ?? "?"} to=${to ?? "?"}) [${flowId}]`,
-    );
-    logFlowStep(
-      pipeline,
-      { flowId },
-      {
-        step_name: "ocw_empty_promise_blocked",
-        step_type: "internal",
-        status: "ok",
-        input_text: content.slice(0, 500),
-        output_text: demoted.slice(0, 500),
-        metadata: { reason: "zero_tool_stalling", channel: channel ?? null, to: to ?? null },
-      },
-    );
-    content = demoted;
   }
 
   if (content !== event.content) {

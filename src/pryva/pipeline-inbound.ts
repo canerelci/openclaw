@@ -19,6 +19,7 @@ import type {
   PluginHookBeforePromptBuildResult,
   PluginHookMessageReceivedEvent,
 } from "../plugins/types.js";
+import { markFastAckSent } from "./ack.js";
 import { pryvaFetch, pryvaFetchQuotaAware, type PryvaQuotaRefusal } from "./backend.js";
 import type { PipelineInboundContext } from "./context.js";
 import { generateFlowId, normalizeTrigger, type FlowSource } from "./flow-registry.js";
@@ -230,13 +231,20 @@ async function runEar(pipeline: PryvaPipeline, entry: PipelineInboundContext): P
  */
 async function deliverFastAck(
   pipeline: PryvaPipeline,
-  opts: { to: string; content: string; channel: string; accountId?: string; sessionKey?: string },
+  opts: {
+    to: string;
+    content: string;
+    channel: string;
+    accountId?: string;
+    sessionKey?: string;
+  },
 ): Promise<boolean> {
   if (!pipeline.rawCfg) {
     return false;
   }
   try {
     const { sendMessage } = await import("../infra/outbound/message.js");
+    markFastAckSent(opts.to, opts.content);
     await sendMessage({
       to: opts.to,
       content: opts.content,
@@ -487,10 +495,20 @@ export async function onMessageReceived(
               step_type: "outbound",
               status: "ok",
               output_text: ackText,
-              metadata: { pryva_ack: true, ear_driven: true, channel, sender: from },
+              metadata: {
+                pryva_ack: true,
+                ear_driven: true,
+                channel,
+                sender: from,
+              },
             },
           );
-          void deliverFastAck(pipeline, { to: from, content: ackText, channel, sessionKey });
+          void deliverFastAck(pipeline, {
+            to: from,
+            content: ackText,
+            channel,
+            sessionKey,
+          });
         }
         // A longer out-of-scope request skipped the pre-agent quick-reply probe. Ear owns the
         // same behavior here: deliver its generated one-sentence rejection, then let
@@ -509,7 +527,12 @@ export async function onMessageReceived(
               status: "ok",
               input_text: content.slice(0, 500),
               output_text: scopeReply.slice(0, 500),
-              metadata: { scope_rejection: true, ear_direct: true, channel, sender: from },
+              metadata: {
+                scope_rejection: true,
+                ear_direct: true,
+                channel,
+                sender: from,
+              },
             },
           );
           entry.scopeReplyDelivered = await deliverFastAck(pipeline, {
@@ -589,7 +612,12 @@ function takeBridgeFlowFile(
       const written = typeof body.sessionKey === "string" ? body.sessionKey : "";
       if (!flowId || !sessionKeysMatch(written, sessionKey)) continue;
       if (!best || stat.mtimeMs >= best.mtime) {
-        best = { flowId, source: bridgeFlowSource(body.source), mtime: stat.mtimeMs, file };
+        best = {
+          flowId,
+          source: bridgeFlowSource(body.source),
+          mtime: stat.mtimeMs,
+          file,
+        };
       }
     } catch {
       continue;
@@ -654,7 +682,11 @@ export async function onBeforeAgentStart(
     delete process.env.PRYVA_FLOW_ID;
     const envSource = (process.env.PRYVA_FLOW_SOURCE as FlowSource) || "internal_chat";
     delete process.env.PRYVA_FLOW_SOURCE;
-    pipeline.registry.bindFlow(envFlowId, envSource, { runId, sessionKey, sessionId });
+    pipeline.registry.bindFlow(envFlowId, envSource, {
+      runId,
+      sessionKey,
+      sessionId,
+    });
     logFlowResume(pipeline, envFlowId, envSource, { runId, sessionKey });
     return;
   }
@@ -689,8 +721,15 @@ export async function onBeforeAgentStart(
   // does not inherit the CLI's PRYVA_FLOW_ID. Read it only when no explicit id was attached.
   const bridged = takeBridgeFlowFile(sessionKey);
   if (bridged) {
-    pipeline.registry.bindFlow(bridged.flowId, bridged.source, { runId, sessionKey, sessionId });
-    logFlowResume(pipeline, bridged.flowId, bridged.source, { runId, sessionKey });
+    pipeline.registry.bindFlow(bridged.flowId, bridged.source, {
+      runId,
+      sessionKey,
+      sessionId,
+    });
+    logFlowResume(pipeline, bridged.flowId, bridged.source, {
+      runId,
+      sessionKey,
+    });
     return;
   }
 
@@ -700,7 +739,13 @@ export async function onBeforeAgentStart(
   const hint = pipeline.registry.consumeSourceHint(runId);
   if (hint) {
     const flowId = generateFlowId();
-    pipeline.registry.bindFlow(flowId, hint, { runId, sessionKey, sessionId, channel, sender });
+    pipeline.registry.bindFlow(flowId, hint, {
+      runId,
+      sessionKey,
+      sessionId,
+      channel,
+      sender,
+    });
     logFlowStart(pipeline, flowId, hint, {
       trigger: ctx?.trigger,
       runId,
@@ -778,7 +823,13 @@ export async function onBeforeAgentStart(
   //    new flow with the normalized trigger source.
   const source = normalizeTrigger(ctx?.trigger);
   const flowId = generateFlowId();
-  pipeline.registry.bindFlow(flowId, source, { runId, sessionKey, sessionId, channel, sender });
+  pipeline.registry.bindFlow(flowId, source, {
+    runId,
+    sessionKey,
+    sessionId,
+    channel,
+    sender,
+  });
   logFlowStart(pipeline, flowId, source, {
     trigger: ctx?.trigger,
     runId,

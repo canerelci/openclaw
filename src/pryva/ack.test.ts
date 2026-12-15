@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { fastAckText, isFastAck } from "./ack.js";
+import { consumeFastAckSent, fastAckText, markFastAckSent } from "./ack.js";
 
 const TR_CHECK_HINTS = ["bak", "kontrol"];
 const TR_WORK_HINTS = ["Anla", "Not ", "Tamam", "Hallediyorum"];
@@ -46,16 +46,13 @@ describe("fastAckText registers", () => {
     expect(/look into|checking|let me check/i.test(ack as string)).toBe(false);
   });
 
-  it("every produced ack is recognized by isFastAck", () => {
-    for (const msg of [
-      "Monomoment planı ne durumda, paylaşır mısın?",
-      "Bunların hiçbiri yok. Her şey sana ait olacak bu hesapta, istediğin gibi şekillendir.",
-      "Can you check what happened to the weekly plan?",
-      "The account is fully yours going forward. Aim for maximum follower growth please.",
-    ]) {
-      const ack = fastAckText(msg);
-      expect(ack).not.toBeNull();
-      expect(isFastAck(ack as string)).toBe(true);
-    }
+  it("an ack is recognised only as the send the pipeline marked, once", () => {
+    markFastAckSent("+905551112233", "Tamam, bakıyorum…");
+    expect(consumeFastAckSent("+905551112233", "Tamam, bakıyorum…")).toBe(true);
+    expect(consumeFastAckSent("+905551112233", "Tamam, bakıyorum…")).toBe(false);
+    // The same words the agent wrote itself are not an ack.
+    expect(consumeFastAckSent("+905551112233", "Hemen bakıyorum…")).toBe(false);
+    markFastAckSent("+905551112233", "Anladım.");
+    expect(consumeFastAckSent("+905550000000", "Anladım.")).toBe(false);
   });
 });

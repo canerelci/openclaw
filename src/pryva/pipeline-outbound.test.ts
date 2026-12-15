@@ -1,18 +1,23 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const pryvaFetch = vi.fn();
-vi.mock("./backend.js", () => ({ pryvaFetch: (...args: unknown[]) => pryvaFetch(...args) }));
+vi.mock("./backend.js", () => ({
+  pryvaFetch: (...args: unknown[]) => pryvaFetch(...args),
+}));
 
 const { onMessageSending } = await import("./pipeline-outbound.js");
 const { noteToolCall } = await import("./stalling.js");
 
-// Markdown marker so Mouth actually runs (needsMouth is structural only — not length).
 const HONEST =
   "Anladım, logo yerleşimini düzeltmek için markanın logo dosyasını ve görsel kurallarını " +
   "kontrol etmem lazım — **logo dosyasını** atabilir misin?";
 const PROMISE = "Hemen yenisini hazırlıyorum, birkaç dakika içinde geliyor.";
 
-type FetchCall = { path: string; body: Record<string, unknown>; opts: { flowId?: string } };
+type FetchCall = {
+  path: string;
+  body: Record<string, unknown>;
+  opts: { flowId?: string };
+};
 
 function calls(): FetchCall[] {
   return pryvaFetch.mock.calls.map((c) => ({
@@ -28,7 +33,11 @@ type Binding = { flowId: string; source?: string } | null;
 
 function makePipeline(
   binding: Binding,
-  matched: { originalMessage?: string; earPlan?: unknown; flowId?: string } | null = {
+  matched: {
+    originalMessage?: string;
+    earPlan?: unknown;
+    flowId?: string;
+  } | null = {
     originalMessage: "3. görseli beğenmedim",
     earPlan: null,
     // Default: inbound flow matches the binding so genuine-reply tests still hit Cortex.
@@ -47,7 +56,12 @@ function makePipeline(
     },
     registry: {
       resolve: vi.fn(() =>
-        binding ? { flowId: binding.flowId, source: binding.source ?? "owner_message" } : null,
+        binding
+          ? {
+              flowId: binding.flowId,
+              source: binding.source ?? "owner_message",
+            }
+          : null,
       ),
       getRunTrigger: vi.fn((runId?: string) => (runId ? runTriggers[runId] : undefined)),
     },
@@ -110,7 +124,11 @@ describe("onMessageSending error-reply neutralization", () => {
     const result = await onMessageSending(
       pipeline,
       { to: "owner", content: BILLING_ERROR, isError: true },
-      { channelId: "whatsapp", sessionKey: "agent:main:main", runId: "run-billing" } as never,
+      {
+        channelId: "whatsapp",
+        sessionKey: "agent:main:main",
+        runId: "run-billing",
+      } as never,
     );
 
     expect(result?.content).toBeDefined();
@@ -153,54 +171,98 @@ describe("onMessageSending error-reply neutralization", () => {
   });
 });
 
-describe("onMessageSending empty-promise backstop", () => {
-  it("demotes a promise that MOUTH reintroduced into an honest draft (fl-6cb0e7d6fda4)", async () => {
-    // Real prod shape: the agent's final reply was honest, Cortex blocked without a rewrite,
-    // and Mouth handed back an empty promise. The backstop must run after Mouth, not before.
-    pryvaFetch.mockImplementation(async (_cfg, _m, path: string) => {
-      if (path === "/pipeline/cortex") {
-        return { action: "block" };
-      }
-      if (path === "/pipeline/mouth") {
-        return { polished: PROMISE };
-      }
-      return null;
-    });
-    const pipeline = makePipeline({ flowId: "fl-real" });
-
-    const result = await onMessageSending(pipeline, { to: "owner", content: HONEST }, {
-      channelId: "whatsapp",
-      sessionKey: "agent:main:main",
-      runId: "run-no-tools",
-    } as never);
-
-    expect(result?.content).not.toContain("hazırlıyorum");
-    expect(result?.content).toContain("Bu konuda bir güncelleme vermeye çalıştım ama emin değilim");
-
-    const blocked = calls().filter(
+describe("onMessageSending zero-tool stalling (T2021, D644)", () => {
+  const STALL = { issues: [{ type: "zero_tool_stall" }] };
+  const blockedSteps = () =>
+    calls().filter(
       (c) => c.path === "/flows/log-step" && c.body.step_name === "ocw_empty_promise_blocked",
     );
-    expect(blocked).toHaveLength(1);
-    expect(blocked[0]?.opts.flowId).toBe("fl-real");
+  const send = (runId: string, language?: string) =>
+    onMessageSending(
+      makePipeline(
+        { flowId: "fl-real" },
+        {
+          originalMessage: "3. görseli beğenmedim",
+          earPlan: language ? { response_language: language } : null,
+          flowId: "fl-real",
+        },
+      ),
+      { to: "owner", content: PROMISE },
+      { channelId: "whatsapp", sessionKey: "agent:main:main", runId } as never,
+    );
+
+  it("a typed zero_tool_stall with no work tool becomes the honest line, in the Ear's language", async () => {
+    pryvaFetch.mockImplementation(async (_c, _m, path: string) =>
+      path === "/pipeline/cortex" ? STALL : null,
+    );
+    const tr = await send("run-stall-tr", "tr");
+    expect(tr?.content).toContain("Bu konuda bir güncelleme vermeye çalıştım");
+    const en = await send("run-stall-en", "en");
+    expect(en?.content).toContain("I tried to give you an update");
+    expect(blockedSteps()).toHaveLength(2);
+    expect(blockedSteps()[0]?.opts.flowId).toBe("fl-real");
+    // Decided at that point: Mouth never gets the chance to put the promise back.
+    expect(calls().some((c) => c.path === "/pipeline/mouth")).toBe(false);
   });
 
-  it("leaves a promise alone when the run actually did work", async () => {
-    pryvaFetch.mockImplementation(async (_cfg, _m, path: string) => {
-      if (path === "/pipeline/mouth") {
-        return { polished: PROMISE };
-      }
-      return null;
+  it("defaults the honest line to English when the Ear gave no language", async () => {
+    pryvaFetch.mockImplementation(async (_c, _m, path: string) =>
+      path === "/pipeline/cortex" ? { issues: [{ type: "false_completion" }] } : null,
+    );
+    const out = await send("run-stall-none");
+    expect(out?.content).toContain("I tried to give you an update");
+  });
+
+  it("sends Cortex's own content when it supplied one", async () => {
+    pryvaFetch.mockImplementation(async (_c, _m, path: string) =>
+      path === "/pipeline/cortex"
+        ? { ...STALL, content: "Logoyu atar mısın, oradan başlayayım." }
+        : null,
+    );
+    const out = await send("run-stall-content", "tr");
+    expect(out?.content).toBe("Logoyu atar mısın, oradan başlayayım.");
+    expect(blockedSteps()[0]?.body.metadata).toMatchObject({
+      method: "cortex",
     });
-    noteToolCall("run-did-work", "image_gen");
-    const pipeline = makePipeline({ flowId: "fl-real" });
+  });
 
-    const result = await onMessageSending(pipeline, { to: "owner", content: HONEST }, {
+  it("leaves the reply alone when the run did work", async () => {
+    pryvaFetch.mockImplementation(async (_c, _m, path: string) =>
+      path === "/pipeline/cortex" ? STALL : null,
+    );
+    noteToolCall("run-stall-work", "image_gen");
+    const out = await send("run-stall-work", "tr");
+    expect(out).toBeUndefined();
+    expect(blockedSteps()).toHaveLength(0);
+  });
+
+  it("promise wording is not acted on unless Cortex typed it", async () => {
+    pryvaFetch.mockImplementation(async (_c, _m, path: string) =>
+      path === "/pipeline/cortex" ? { issues: [] } : null,
+    );
+    const out = await send("run-stall-untyped", "tr");
+    expect(out).toBeUndefined();
+    expect(blockedSteps()).toHaveLength(0);
+  });
+});
+
+describe("onMessageSending Mouth gate (T2021, D644)", () => {
+  const run = async (content: string) => {
+    await onMessageSending(makePipeline({ flowId: "fl-real" }), { to: "owner", content }, {
       channelId: "whatsapp",
-      runId: "run-did-work",
+      runId: "run-mouth",
     } as never);
-
-    expect(result?.content).toBe(PROMISE);
-    expect(calls().some((c) => c.body?.step_name === "ocw_empty_promise_blocked")).toBe(false);
+    return calls().some((c) => c.path === "/pipeline/mouth");
+  };
+  it("a reply to the inbound longer than 80 characters goes to Mouth, markup or not", async () => {
+    expect(
+      await run(
+        "Anladım, logo yerleşimini düzeltmek için markanın logo dosyasını ve görsel kurallarını görmem lazım.",
+      ),
+    ).toBe(true);
+  });
+  it("a short reply does not, even with markdown or a UUID-shaped token", async () => {
+    expect(await run("**Tamam**, 3f2a9c1e-77b0 numaralı işi `kapattım`.")).toBe(false);
   });
 });
 
@@ -212,7 +274,11 @@ describe("onMessageSending T245 Cortex/Mouth AND-gate", () => {
   it("T496: runs Cortex (but NOT Mouth) for system-source push — proactive owner-facing", async () => {
     const pipeline = makePipeline(
       { flowId: "fl-system", source: "system" },
-      { originalMessage: "eski owner mesajı", earPlan: null, flowId: "fl-old-owner" },
+      {
+        originalMessage: "eski owner mesajı",
+        earPlan: null,
+        flowId: "fl-old-owner",
+      },
     );
 
     await onMessageSending(pipeline, { to: "telegram:1511273575", content: SYSTEM_PUSH }, {
@@ -226,8 +292,11 @@ describe("onMessageSending T245 Cortex/Mouth AND-gate", () => {
     expect(calls().some((c) => c.path === "/pipeline/mouth")).toBe(false);
     // findLatest must NOT be consulted for inbound matching.
     expect(
-      (pipeline as unknown as { ctxStore: { findLatest: ReturnType<typeof vi.fn> } }).ctxStore
-        .findLatest,
+      (
+        pipeline as unknown as {
+          ctxStore: { findLatest: ReturnType<typeof vi.fn> };
+        }
+      ).ctxStore.findLatest,
     ).not.toHaveBeenCalled();
   });
 
@@ -236,7 +305,11 @@ describe("onMessageSending T245 Cortex/Mouth AND-gate", () => {
     // but the push binding is a different/system flow → mismatch → skip.
     const pipeline = makePipeline(
       { flowId: "fl-push", source: "owner_message" },
-      { originalMessage: "owner old question", earPlan: null, flowId: "fl-old-inbound" },
+      {
+        originalMessage: "owner old question",
+        earPlan: null,
+        flowId: "fl-old-inbound",
+      },
     );
 
     await onMessageSending(pipeline, { to: "telegram:1", content: SYSTEM_PUSH }, {
@@ -250,7 +323,11 @@ describe("onMessageSending T245 Cortex/Mouth AND-gate", () => {
   it("runs Cortex for a genuine agent reply (source allowlist + flow match)", async () => {
     const pipeline = makePipeline(
       { flowId: "fl-turn", source: "owner_message" },
-      { originalMessage: "3. görseli beğenmedim", earPlan: null, flowId: "fl-turn" },
+      {
+        originalMessage: "3. görseli beğenmedim",
+        earPlan: null,
+        flowId: "fl-turn",
+      },
     );
 
     await onMessageSending(pipeline, { to: "owner", content: HONEST }, {
@@ -274,8 +351,11 @@ describe("onMessageSending T245 Cortex/Mouth AND-gate", () => {
     expect(calls().some((c) => c.path === "/pipeline/cortex")).toBe(true);
     // findLatest must NOT be consulted for inbound matching.
     expect(
-      (pipeline as unknown as { ctxStore: { findLatest: ReturnType<typeof vi.fn> } }).ctxStore
-        .findLatest,
+      (
+        pipeline as unknown as {
+          ctxStore: { findLatest: ReturnType<typeof vi.fn> };
+        }
+      ).ctxStore.findLatest,
     ).not.toHaveBeenCalled();
   });
 
@@ -460,7 +540,9 @@ describe("onMessageSending persona integrity (T2018, D644)", () => {
     expect(out).toEqual({
       content: "Şu anda küçük bir teknik aksaklık yaşıyorum, en kısa sürede size dönüş yapacağım.",
     });
-    expect(roleBreakStep()?.body.metadata).toMatchObject({ method: "safe_line" });
+    expect(roleBreakStep()?.body.metadata).toMatchObject({
+      method: "safe_line",
+    });
   });
 
   it("the safe line follows response_language, not the draft's text (en over a Turkish draft)", async () => {
@@ -476,7 +558,9 @@ describe("onMessageSending persona integrity (T2018, D644)", () => {
     cortexAnswers({ ...ROLE_BREAK, content: IN_PERSONA }, null);
     const out = await reply("tr");
     expect((out as { content: string }).content).not.toBe(IN_PERSONA);
-    expect(roleBreakStep()?.body.metadata).toMatchObject({ method: "safe_line" });
+    expect(roleBreakStep()?.body.metadata).toMatchObject({
+      method: "safe_line",
+    });
   });
 
   it("a proactive owner send with no clean candidate is held, not delivered", async () => {

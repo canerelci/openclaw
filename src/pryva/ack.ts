@@ -113,19 +113,43 @@ export function fastAckText(content: string): string | null {
 }
 
 /**
- * Is this text one of our canned fast-acks? `message_sending` uses this to skip
- * the Cortex/Mouth quality gate for an ack (D3) — the ack is a pre-approved
- * instant greeting; QA-ing it would burn an LLM call and add latency to the one
- * message meant to be instant. Membership check (not a regex) so it stays exact
- * and robust to the canned pools changing.
+ * Sends the pipeline itself made as an instant courtesy (the Ear-driven ack, a quota refusal).
+ * `pipeline-inbound.ts` marks each one when it sends it; `message_sending` consumes the mark to
+ * skip the Cortex/Mouth gate for that exact send. The mark is the fact that WE sent it to this
+ * recipient with this exact text — no reading of the words. Entries expire so a send that never
+ * reaches the hook cannot linger.
  */
-export function isFastAck(content: string): boolean {
-  const s = (content || "").trim();
-  return (
-    s.length > 0 &&
-    (ACK_CHECK_TR.includes(s) ||
-      ACK_CHECK_EN.includes(s) ||
-      ACK_WORK_TR.includes(s) ||
-      ACK_WORK_EN.includes(s))
-  );
+const SENT_ACK_TTL_MS = 2 * 60 * 1000;
+const sentAcks = new Map<string, number>();
+
+function ackKey(to: string, content: string): string {
+  return `${to}\u0000${content.trim()}`;
+}
+
+/** Record that the pipeline is about to send `content` to `to` as an ack. */
+export function markFastAckSent(to: string, content: string, now = Date.now()): void {
+  for (const [key, at] of sentAcks) {
+    if (now - at > SENT_ACK_TTL_MS) {
+      sentAcks.delete(key);
+    }
+  }
+  sentAcks.set(ackKey(to, content), now);
+}
+
+/** Was this outbound the ack the pipeline marked? Consumes the mark. */
+export function consumeFastAckSent(
+  to: string | undefined,
+  content: string,
+  now = Date.now(),
+): boolean {
+  if (!to) {
+    return false;
+  }
+  const key = ackKey(to, content);
+  const at = sentAcks.get(key);
+  if (at === undefined) {
+    return false;
+  }
+  sentAcks.delete(key);
+  return now - at <= SENT_ACK_TTL_MS;
 }
