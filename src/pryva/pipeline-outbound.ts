@@ -21,12 +21,12 @@ import type {
 import { isFastAck } from "./ack.js";
 import { pryvaFetch } from "./backend.js";
 import type { PipelineInboundContext } from "./context.js";
-import { neutralizeErrorReply } from "./error-reply.js";
+import { neutralizeErrorReply, safeLine } from "./error-reply.js";
 import { UNBOUND_FLOW_ID } from "./flow-registry.js";
 import { rememberedGroupName } from "./group-listen.js";
 import { classifyGroupOutboundTarget, decideGroupOutboundGate } from "./group-outbound-gate.js";
 import { logFlowStep, type PryvaPipeline } from "./pipeline.js";
-import { baseStripOutbound, guardRoleBreak } from "./sanitize.js";
+import { baseStripOutbound } from "./sanitize.js";
 import {
   demoteEmptyPromise,
   getToolCallsCount,
@@ -60,6 +60,16 @@ const CORTEX_PROACTIVE_SOURCES = new Set([
   "subagent",
   "tool_completion",
 ]);
+
+type CortexAnswer = {
+  action?: string;
+  content?: string;
+  issues?: Array<{ type?: string }>;
+};
+
+function hasRoleBreakIssue(answer: CortexAnswer | null): boolean {
+  return Array.isArray(answer?.issues) && answer.issues.some((i) => i?.type === "role_break");
+}
 
 function matchInboundContext(
   pipeline: PryvaPipeline,
@@ -256,9 +266,67 @@ export async function onMessageSending(
     }
     const result = (await pryvaFetch(pipeline.cfg, "POST", "/pipeline/cortex", payload, {
       flowId,
-    })) as { action?: string; content?: string } | null;
-    if (result?.content) {
-      content = guardRoleBreak(result.content);
+    })) as CortexAnswer | null;
+    if (hasRoleBreakIssue(result)) {
+      // Persona integrity is Cortex's typed `role_break` issue (an enum compare, never a text
+      // match, and never gated on `action`). Cortex's own in-persona content is the candidate.
+      const candidate =
+        typeof result?.content === "string" &&
+        result.content.trim() &&
+        result.content.trim() !== content.trim()
+          ? result.content
+          : null;
+      let method: "cortex" | "safe_line" | "hold" = "cortex";
+      if (candidate) {
+        // One more Cortex pass on the candidate; it is sent only when that pass finds no break.
+        const again = (await pryvaFetch(
+          pipeline.cfg,
+          "POST",
+          "/pipeline/cortex",
+          { ...payload, draft: candidate },
+          { flowId },
+        )) as CortexAnswer | null;
+        if (again && !hasRoleBreakIssue(again)) {
+          content = candidate;
+        } else {
+          method = isReplyToMatchedInbound ? "safe_line" : "hold";
+        }
+      } else {
+        method = isReplyToMatchedInbound ? "safe_line" : "hold";
+      }
+      const responseLanguage =
+        typeof earPlan?.response_language === "string" ? earPlan.response_language : undefined;
+      if (method === "safe_line") {
+        content = safeLine(responseLanguage);
+      }
+      pipeline.log.warn(
+        `outbound role_break (${method}) run=${runId ?? "?"} to=${to ?? "?"} [${flowId}]`,
+      );
+      logFlowStep(
+        pipeline,
+        { flowId },
+        {
+          step_name: "ocw_role_break",
+          step_type: "review",
+          status: "ok",
+          input_text: sanitized.slice(0, 500),
+          output_text: method === "hold" ? null : content.slice(0, 500),
+          metadata: {
+            reason: "role_break",
+            method,
+            channel: channel ?? null,
+            to: to ?? null,
+          },
+        },
+      );
+      if (method === "hold") {
+        return { cancel: true, cancelReason: "role_break" };
+      }
+      // Decided here: no Mouth (its request carries no issue to fix) and no later backstop
+      // that could put the break or a promise back into the line.
+      return content !== event.content ? { content } : undefined;
+    } else if (result?.content) {
+      content = result.content;
     } else if (result?.action === "block") {
       pipeline.log.warn(`cortex flagged outbound to ${to ?? "?"} (passing through) [${flowId}]`);
     }
@@ -292,7 +360,7 @@ export async function onMessageSending(
       { flowId },
     )) as { polished?: string } | null;
     if (result?.polished) {
-      content = guardRoleBreak(result.polished);
+      content = result.polished;
     }
   }
 

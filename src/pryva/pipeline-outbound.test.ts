@@ -390,3 +390,118 @@ describe("onMessageSending trigger_text (T2014, D641)", () => {
     expect(cortex?.body.trigger_text).toBeUndefined();
   });
 });
+
+describe("onMessageSending persona integrity (T2018, D644)", () => {
+  // The drafts carry no persona wording on purpose: the gate acts on Cortex's typed issue,
+  // so a test driven by marker strings would prove the regex, not the gate.
+  const DRAFT = "Takvimine baktım, perşembe öğleden sonra iki saat boşluğun var, oraya koyalım mı?";
+  const IN_PERSONA =
+    "Takvimine baktım, perşembe öğleden sonra iki saat boşluğun var — oraya koyayım.";
+  const ROLE_BREAK = { issues: [{ type: "role_break" }] };
+
+  function cortexAnswers(...answers: Array<Record<string, unknown> | null>) {
+    let n = 0;
+    pryvaFetch.mockImplementation(async (_cfg: unknown, _m: string, path: string) => {
+      if (path !== "/pipeline/cortex") {
+        return null;
+      }
+      const answer = answers[Math.min(n, answers.length - 1)];
+      n += 1;
+      return answer;
+    });
+  }
+
+  const cortexCalls = () => calls().filter((c) => c.path === "/pipeline/cortex");
+  const roleBreakStep = () =>
+    calls().find((c) => c.path === "/flows/log-step" && c.body.step_name === "ocw_role_break");
+
+  async function reply(language: string | undefined) {
+    const pipeline = makePipeline(
+      { flowId: "fl-rb", source: "owner_message" },
+      {
+        originalMessage: "perşembe için bir şey var mı?",
+        earPlan: { response_language: language, is_owner: true },
+        flowId: "fl-rb",
+      },
+    );
+    return onMessageSending(pipeline, { to: "owner", content: DRAFT }, {
+      channelId: "whatsapp",
+      sessionKey: "agent:main:main",
+      runId: "run-rb",
+    } as never);
+  }
+
+  async function proactive() {
+    const pipeline = makePipeline({ flowId: "fl-rb", source: "heartbeat" }, null);
+    return onMessageSending(pipeline, { to: "owner", content: DRAFT }, {
+      channelId: "whatsapp",
+      sessionKey: "agent:main:main",
+      runId: "run-rb-p",
+    } as never);
+  }
+
+  it("a reply sends Cortex's in-persona content once a second Cortex pass finds no break", async () => {
+    cortexAnswers({ ...ROLE_BREAK, action: "revise", content: IN_PERSONA }, { issues: [] });
+    const out = await reply("tr");
+    expect(out).toEqual({ content: IN_PERSONA });
+    expect(cortexCalls()).toHaveLength(2);
+    expect(cortexCalls()[1].body.draft).toBe(IN_PERSONA);
+    expect(calls().some((c) => c.path === "/pipeline/mouth")).toBe(false);
+    expect(roleBreakStep()?.body.metadata).toMatchObject({
+      reason: "role_break",
+      method: "cortex",
+    });
+    expect(roleBreakStep()?.body.step_type).toBe("review");
+  });
+
+  it("a reply still flagged on the second pass gets the safe line in the typed language (tr)", async () => {
+    cortexAnswers({ ...ROLE_BREAK, content: IN_PERSONA }, ROLE_BREAK);
+    const out = await reply("tr");
+    expect(out).toEqual({
+      content: "Şu anda küçük bir teknik aksaklık yaşıyorum, en kısa sürede size dönüş yapacağım.",
+    });
+    expect(roleBreakStep()?.body.metadata).toMatchObject({ method: "safe_line" });
+  });
+
+  it("the safe line follows response_language, not the draft's text (en over a Turkish draft)", async () => {
+    cortexAnswers(ROLE_BREAK);
+    const out = await reply("en");
+    expect(out).toEqual({
+      content: "I'm having a temporary issue right now — I'll get back to you shortly.",
+    });
+    expect(cortexCalls()).toHaveLength(1);
+  });
+
+  it("an unanswered second pass is not a clean pass: the reply gets the safe line", async () => {
+    cortexAnswers({ ...ROLE_BREAK, content: IN_PERSONA }, null);
+    const out = await reply("tr");
+    expect((out as { content: string }).content).not.toBe(IN_PERSONA);
+    expect(roleBreakStep()?.body.metadata).toMatchObject({ method: "safe_line" });
+  });
+
+  it("a proactive owner send with no clean candidate is held, not delivered", async () => {
+    cortexAnswers(ROLE_BREAK);
+    const out = await proactive();
+    expect(out).toEqual({ cancel: true, cancelReason: "role_break" });
+    expect(roleBreakStep()?.body.metadata).toMatchObject({ method: "hold" });
+  });
+
+  it("a proactive owner send with a clean candidate delivers the candidate", async () => {
+    cortexAnswers({ ...ROLE_BREAK, content: IN_PERSONA }, { issues: [] });
+    const out = await proactive();
+    expect(out).toEqual({ content: IN_PERSONA });
+  });
+
+  it("persona wording in a draft is not acted on unless Cortex typed it as role_break", async () => {
+    cortexAnswers({ issues: [] });
+    const pipeline = makePipeline({ flowId: "fl-rb", source: "owner_message" });
+    const aiText =
+      "Ben bir yapay zeka asistanıyım, perşembe için boş bir saat bulabilirim ama emin değilim.";
+    const out = await onMessageSending(pipeline, { to: "owner", content: aiText }, {
+      channelId: "whatsapp",
+      runId: "run-rb-n",
+    } as never);
+    expect(out).toBeUndefined();
+    expect(roleBreakStep()).toBeUndefined();
+  });
+});

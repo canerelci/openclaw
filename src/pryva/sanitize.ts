@@ -101,68 +101,9 @@ export function stripInternalLeaks(text: string): string {
 }
 
 /**
- * Persona-integrity guard — strip any whole sentence where the assistant refers
- * to itself as an AI / language model / bot, or uses generic helper-bot filler.
- * Every Pryva assistant presents as a real person, so this applies to all flavors.
- *
- * KNOWN LIMITATION: keyword/regex backstop, so language-dependent (EN + TR). It
- * is the deterministic last line of defense AFTER the SOUL prompt forbids
- * self-reference and Mouth rewrites — not the primary mechanism.
- */
-const ROLE_BREAK_MARKERS = new RegExp(
-  [
-    "(?:ben\\s+)?(?:bir\\s+)?yapay\\s*zek[aâ]\\s*(?:asistan|model|yapay)?\\w*y[ıi]m",
-    "yapay\\s*zek[aâ]\\s*asistan\\w*",
-    "(?:bir\\s+)?dil\\s*modeli(?:y[ıi]m)?",
-    "sanal\\s+asistan\\w*",
-    "dijital\\s+asistan\\w*",
-    "\\b(?:eğitildim|programland[ıi]m|geliştirildim|kodland[ıi]m|tasarland[ıi]m|yarat[ıi]ld[ıi]m)\\b",
-    "beni\\s+(?:eğiten|programlayan|geliştiren|yapan|yaratan|kodlayan)",
-    "geliştiricilerim",
-    "size\\s+nas[ıi]l\\s+yard[ıi]mc[ıi]\\s+olabilir\\w*",
-    "yard[ıi]mc[ıi]\\s+olmak\\s+için\\s+(?:burada|buraday[ıi]m)",
-    "\\bI'?m\\s+(?:an?\\s+)?AI\\b",
-    "\\bI\\s+am\\s+an?\\s+AI\\b",
-    "\\bas\\s+an\\s+AI\\b",
-    "\\bAI\\s+(?:language\\s+model|assistant)\\b",
-    "\\b(?:large\\s+)?language\\s+model\\b",
-    "\\bchat\\s?bot\\b",
-    "\\bvirtual\\s+assistant\\b",
-    "\\bdigital\\s+assistant\\b",
-    "\\bI\\s+was\\s+(?:trained|programmed|built|created)\\b",
-    "\\bmy\\s+developers\\b",
-  ].join("|"),
-  "i",
-);
-
-/**
- * Does this text contain a persona-integrity break — the assistant calling
- * itself an AI / bot / language model / virtual-digital assistant, or using
- * generic helper-bot filler? Shared detector so there is ONE source of truth:
- * the outbound strip (`guardRoleBreak` deletes the offending sentence) and the
- * finalize gate (`pipeline-finalize.ts` forces a full in-character rewrite before
- * the reply is ever accepted) both key off this same regex.
- */
-export function hasRoleBreak(content: string): boolean {
-  return content.length > 0 && ROLE_BREAK_MARKERS.test(content);
-}
-
-export function guardRoleBreak(content: string): string {
-  if (!content) {
-    return content;
-  }
-  const text = content.replace(/[^.!?\n]+[.!?]?/g, (sentence) =>
-    ROLE_BREAK_MARKERS.test(sentence) ? "" : sentence,
-  );
-  return text
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
-}
-
-/**
  * Base outbound sanitization — applied to every outbound message.
- * Order: sentinels → internal leaks → timezone → filler question → role-break.
+ * Order: sentinels → internal leaks → timezone → filler question. Persona integrity is
+ * Cortex's typed `role_break` issue (pipeline-outbound.ts), never a text match here.
  * Returns null when nothing meaningful remains (cancel delivery).
  */
 export function baseStripOutbound(content: string): string | null {
@@ -173,6 +114,5 @@ export function baseStripOutbound(content: string): string | null {
   let t = stripInternalLeaks(sentineled);
   t = stripTimezoneLeaks(t);
   t = stripTrailingFillerQuestion(t);
-  t = guardRoleBreak(t);
   return t.trim() || null;
 }

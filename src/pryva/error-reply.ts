@@ -27,3 +27,15 @@ export function neutralizeErrorReply(originalText: string, responseLanguage?: st
     : TR_HINT_RE.test(originalText);
   return turkish ? NEUTRAL_ERROR_TR : NEUTRAL_ERROR_EN;
 }
+
+/**
+ * The line a reply gets when Cortex flags a persona break (`role_break`) and no clean
+ * in-persona rewrite could be confirmed. The language is the Ear plan's typed
+ * `response_language` only — no detection over the draft's text. Anything that is not a
+ * Turkish code gets English.
+ */
+export function safeLine(responseLanguage?: string): string {
+  const lang = responseLanguage?.trim().toLowerCase() ?? "";
+  const turkish = lang.startsWith("tr") || lang.startsWith("tür") || lang.startsWith("tur");
+  return turkish ? NEUTRAL_ERROR_TR : NEUTRAL_ERROR_EN;
+}
