@@ -239,6 +239,14 @@ export async function onMessageSending(
         status: t.status,
       })),
     };
+    // T2014 (D641): a proactive owner turn has no inbound message, so the text that started the
+    // run is what the backend ledger holds as [1]. A reply to an inbound keeps original_message.
+    if (isOwnerFacingProactive) {
+      const triggerText = pipeline.registry.getRunTrigger(runId);
+      if (triggerText) {
+        payload.trigger_text = triggerText;
+      }
+    }
     if (earPlan) {
       payload.intent = earPlan.intent;
       payload.key_points = earPlan.key_points;

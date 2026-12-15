@@ -22,6 +22,8 @@ function calls(): FetchCall[] {
   }));
 }
 
+const runTriggers: Record<string, string> = {};
+
 type Binding = { flowId: string; source?: string } | null;
 
 function makePipeline(
@@ -47,6 +49,7 @@ function makePipeline(
       resolve: vi.fn(() =>
         binding ? { flowId: binding.flowId, source: binding.source ?? "owner_message" } : null,
       ),
+      getRunTrigger: vi.fn((runId?: string) => (runId ? runTriggers[runId] : undefined)),
     },
     log: { warn: vi.fn(), debug: vi.fn(), info: vi.fn() },
   } as never;
@@ -357,5 +360,33 @@ describe("T496: Cortex gate widening for proactive owner-facing sources", () => 
     );
     expect(step?.body?.metadata?.is_reply_to_matched_inbound).toBe(true);
     expect(step?.body?.metadata?.is_owner_facing_proactive).toBe(false);
+  });
+});
+
+describe("onMessageSending trigger_text (T2014, D641)", () => {
+  const CHECK_IN =
+    "Haftalık planı kontrol et: bekleyen üç içerik var, sahibine durumu özetle ve onay iste.";
+
+  async function send(source: string, matched: Parameters<typeof makePipeline>[1], runId: string) {
+    const pipeline = makePipeline({ flowId: "fl-x", source }, matched);
+    await onMessageSending(pipeline, { to: "owner", content: HONEST }, {
+      channelId: "whatsapp",
+      sessionKey: "agent:main:main",
+      runId,
+    } as never);
+    return calls().find((c) => c.path === "/pipeline/cortex");
+  }
+
+  it("a proactive owner turn sends the text that started the run as trigger_text", async () => {
+    runTriggers["run-hb"] = CHECK_IN;
+    const cortex = await send("scheduled_todo", null, "run-hb");
+    expect(cortex?.body.trigger_text).toBe(CHECK_IN);
+  });
+
+  it("an owner reply keeps its original_message and sends no trigger_text", async () => {
+    runTriggers["run-own"] = "the run prompt must not be used on a reply";
+    const cortex = await send("owner_message", undefined, "run-own");
+    expect(cortex?.body.original_message).toBe("3. görseli beğenmedim");
+    expect(cortex?.body.trigger_text).toBeUndefined();
   });
 });

@@ -628,6 +628,10 @@ export async function onBeforeAgentStart(
     return;
   }
 
+  // T2014: keep the prompt that started the run. A proactive owner turn has no inbound, and the
+  // outbound Cortex review needs this text as its ledger [1] (`trigger_text`).
+  pipeline.registry.noteRunTrigger(runId, event?.prompt);
+
   // 1. Already bound (message_received bound this run, or an earlier fire of
   //    this same hook did) → nothing to do. This is the idempotent guard.
   if (pipeline.registry.getFlowForRun(runId)) {

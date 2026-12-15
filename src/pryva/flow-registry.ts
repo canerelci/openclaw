@@ -131,6 +131,9 @@ export class FlowRegistry {
     string,
     { source: FlowSource; parentFlowId?: string; trigger?: string }
   >();
+  /** runId → the prompt that started the run (T2014): what a proactive turn's Cortex review
+   *  holds as ledger [1]. First write wins; GC'd with the run bindings. */
+  private readonly runTriggers = new Map<string, { text: string; at: number }>();
   private lastGc = Date.now();
 
   /**
@@ -254,6 +257,17 @@ export class FlowRegistry {
     this.bindFlow(flowId, source, { runId, parentFlowId });
   }
 
+  /** Remember the prompt that started a run. Idempotent: the first non-empty text wins, so the
+   *  second hook phase (prompt-build, which may carry a rebuilt prompt) never replaces it. */
+  noteRunTrigger(runId: string, text: string | undefined): void {
+    if (!text || !text.trim() || this.runTriggers.has(runId)) return;
+    this.runTriggers.set(runId, { text, at: Date.now() });
+  }
+
+  getRunTrigger(runId: string | undefined): string | undefined {
+    return runId ? this.runTriggers.get(runId)?.text : undefined;
+  }
+
   getFlowForRun(runId: string): FlowBinding | null {
     return this.runs.get(runId) ?? null;
   }
@@ -311,6 +325,9 @@ export class FlowRegistry {
     }
     for (const [sid, b] of this.sessionIdBindings) {
       if (b.startedAt < cutoff) this.sessionIdBindings.delete(sid);
+    }
+    for (const [runId, t] of this.runTriggers) {
+      if (t.at < cutoff) this.runTriggers.delete(runId);
     }
     this.lastGc = now;
   }
