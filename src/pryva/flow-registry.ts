@@ -372,6 +372,8 @@ export type PryvaFlowRegistryGlobal = {
    *  only knows the session id. MUST stay on this surface: attribution duck-types the global on
    *  it, so dropping it silently degrades every gateway ledger row to task=unknown. */
   getFlowForSessionId(sessionId: string): FlowBinding | null;
+  /** The prompt that started a run (extensions send it to Cortex on a proactive owner turn). */
+  getRunTrigger(runId: string | undefined): string | undefined;
   bindExternalFlow(runId: string, flowId: string, source: FlowSource, parentFlowId?: string): void;
   /** D5: attach an external flow by SESSION so a gateway sessions.send/steer run
    *  re-enters that flow. Consumed at before_agent_start. */
@@ -444,6 +446,7 @@ export function publishFlowRegistry(registry: FlowRegistry): PryvaFlowRegistryGl
     getFlowForSession: (sessionKey: string) => registry.getFlowForSession(sessionKey),
     getFlowForRun: (runId: string) => registry.getFlowForRun(runId),
     getFlowForSessionId: (sessionId: string) => registry.getFlowForSessionId(sessionId),
+    getRunTrigger: (runId) => registry.getRunTrigger(runId),
     bindExternalFlow: (runId, flowId, source, parentFlowId) =>
       registry.bindExternalFlow(runId, flowId, source, parentFlowId),
     attachExternalFlowBySession: (sessionKey, flowId, source, parentFlowId) =>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { FlowRegistry } from "./flow-registry.js";
+import { FlowRegistry, getGlobalFlowRegistry, publishFlowRegistry } from "./flow-registry.js";
 
 describe("FlowRegistry.resolve — freshest session binding wins", () => {
   // Reproduces the prod Mina fragmentation (2026-07-08): a new inbound refreshes
@@ -45,5 +45,16 @@ describe("FlowRegistry.resolve — freshest session binding wins", () => {
   it("returns null when nothing binds (caller logs fl-unbound)", () => {
     const r = new FlowRegistry();
     expect(r.resolve("run-x", "sid-x", "sk-x")).toBeNull();
+  });
+});
+
+describe("published flow registry surface", () => {
+  it("serves the run's trigger text to an extension reading the global", () => {
+    const r = new FlowRegistry();
+    r.noteRunTrigger("run-pub", "Check the calendar for tomorrow.");
+    publishFlowRegistry(r);
+    const surface = getGlobalFlowRegistry();
+    expect(surface?.getRunTrigger("run-pub")).toBe("Check the calendar for tomorrow.");
+    expect(surface?.getRunTrigger("run-other")).toBeUndefined();
   });
 });
